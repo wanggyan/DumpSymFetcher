@@ -112,26 +112,28 @@ public:
                          const std::string& filename,
                          uint64_t downloaded_bytes,
                          uint64_t total_bytes,
-                         int active_chunks = 1) {
+                         int active_chunks = 1,
+                         bool reset = false) {
         std::lock_guard<std::mutex> lock(mutex_);
         TimePoint now = Clock::now();
         auto& item = active_[transfer_id];
-        if (item.filename.empty()) {
+        if (item.filename.empty() || reset) {
             item.filename = filename;
             item.initial_bytes = downloaded_bytes;
+            item.downloaded_bytes = downloaded_bytes;
             item.start_time = now;
             item.last_update = now;
+            item.samples.clear();
             item.samples.emplace_back(now, downloaded_bytes);
         } else {
-            if (downloaded_bytes < item.downloaded_bytes) {
-                // Transfer restarted (e.g. retry or fallback candidate)
-                item.initial_bytes = downloaded_bytes;
-                item.start_time = now;
-                item.samples.clear();
-                item.samples.emplace_back(now, downloaded_bytes);
-            } else if (item.samples.empty() ||
-                       std::chrono::duration<double>(now - item.samples.back().first).count() >= 0.1) {
-                item.samples.emplace_back(now, downloaded_bytes);
+            // In multi-chunk mode, concurrent chunk threads can invoke progress_cb slightly
+            // out of order; keep downloaded_bytes monotonic so we never falsely reset timers.
+            if (downloaded_bytes > item.downloaded_bytes) {
+                item.downloaded_bytes = downloaded_bytes;
+            }
+            if (item.samples.empty() ||
+                std::chrono::duration<double>(now - item.samples.back().first).count() >= 0.1) {
+                item.samples.emplace_back(now, item.downloaded_bytes);
             }
             while (item.samples.size() > 2 &&
                    std::chrono::duration<double>(now - item.samples.front().first).count() > 1.2) {
@@ -139,7 +141,6 @@ public:
             }
             item.last_update = now;
         }
-        item.downloaded_bytes = downloaded_bytes;
         item.total_bytes = total_bytes;
         item.active_chunks = std::max(1, active_chunks);
 

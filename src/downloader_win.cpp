@@ -728,7 +728,7 @@ HttpOutcome http_get_with_retries(HINTERNET hSession,
             if (reset_to_zero) downloaded = 0;
             downloaded += delta;
             if (progress_cb) {
-                progress_cb({downloaded, total_hint});
+                progress_cb({downloaded, total_hint, 1, reset_to_zero});
             }
         };
         last = http_get_once(hSession, url, dest_tmp_path, to_memory, insecure_tls,
@@ -1151,7 +1151,7 @@ HttpOutcome http_download_resumable_single(HINTERNET hSession,
             }
             downloaded += delta;
             if (progress_cb) {
-                progress_cb({std::min(downloaded, content_length), content_length});
+                progress_cb({std::min(downloaded, content_length), content_length, 1, reset_to_zero});
             }
         };
 
@@ -1205,6 +1205,13 @@ HttpOutcome http_download_smart(HINTERNET hSession,
         te.kind = HttpOutcome::Kind::TransientError;
         te.error = head.error.empty() ? "HEAD probe transient error" : head.error;
         return te;
+    }
+
+    if (cfg.verbose && cfg.log_fn) {
+        cfg.log_fn("  [HEAD] supported=" + std::string(head.supported ? "1" : "0") +
+                   " len=" + std::to_string(head.content_length) +
+                   " accept_ranges=" + std::string(head.accept_ranges ? "1" : "0") +
+                   (head.error.empty() ? "" : (" err=" + head.error)));
     }
 
     if (head.supported) {
