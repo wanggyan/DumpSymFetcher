@@ -539,6 +539,15 @@ struct WinFileHandle {
     HANDLE h = INVALID_HANDLE_VALUE;
     WinFileHandle() = default;
     explicit WinFileHandle(HANDLE handle) : h(handle) {}
+    WinFileHandle(WinFileHandle&& other) noexcept : h(other.h) { other.h = INVALID_HANDLE_VALUE; }
+    WinFileHandle& operator=(WinFileHandle&& other) noexcept {
+        if (this != &other) {
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            h = other.h;
+            other.h = INVALID_HANDLE_VALUE;
+        }
+        return *this;
+    }
     ~WinFileHandle() {
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
