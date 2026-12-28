@@ -639,6 +639,12 @@ HttpOutcome http_get_once(HINTERNET hSession,
     // (avoiding lost C++ ofstream user-space buffers if interrupted by Ctrl+C during --resume).
     WinFileHandle hFile;
     if (!to_memory) {
+        std::string dir_err;
+        if (!ensure_parent_dir(dest_tmp_path, dir_err)) {
+            out.kind = HttpOutcome::Kind::FatalError;
+            out.error = dir_err;
+            return out;
+        }
         DWORD disp = actually_appending ? OPEN_ALWAYS : CREATE_ALWAYS;
         hFile = WinFileHandle(CreateFileW(
             dest_tmp_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
@@ -862,6 +868,12 @@ HttpOutcome http_download_chunked(HINTERNET hSession,
                 return res;
             }
 
+            std::string dir_err;
+            if (!ensure_parent_dir(meta_path, dir_err)) {
+                res.kind = HttpOutcome::Kind::FatalError;
+                res.error = dir_err;
+                return res;
+            }
             write_meta_text(meta_path,
                             std::to_string(content_length) + " " +
                             std::to_string(num_chunks) + " " +
@@ -869,6 +881,13 @@ HttpOutcome http_download_chunked(HINTERNET hSession,
         }
     } else if (num_chunks <= 1) {
         out_range_rejected = true;
+        return res;
+    }
+
+    std::string chunk_dir_err;
+    if (!ensure_parent_dir(out_tmp_path, chunk_dir_err)) {
+        res.kind = HttpOutcome::Kind::FatalError;
+        res.error = chunk_dir_err;
         return res;
     }
 
@@ -1105,6 +1124,13 @@ HttpOutcome http_download_resumable_single(HINTERNET hSession,
 
     std::string cur_meta;
     if (!read_meta_text(meta_path, cur_meta) || cur_meta != expected_meta) {
+        std::string dir_err;
+        if (!ensure_parent_dir(meta_path, dir_err)) {
+            HttpOutcome err_out;
+            err_out.kind = HttpOutcome::Kind::FatalError;
+            err_out.error = dir_err;
+            return err_out;
+        }
         DeleteFileW(part_path.c_str());
         write_meta_text(meta_path, expected_meta);
     }
@@ -1559,12 +1585,6 @@ FetchResult SymbolDownloader::fetch(const FetchTask& task, ProgressCallback prog
         }
 
         for (const auto& cand : candidates) {
-            std::string dir_err;
-            if (!ensure_parent_dir(wdest, dir_err)) {
-                res.status = FetchStatus::Failed;
-                res.message = dir_err;
-                return res;
-            }
             std::wstring tmp_path = make_temp_path(wdest);
             log("  [GET] " + cand.url);
             auto cand_start = std::chrono::steady_clock::now();
@@ -1624,35 +1644,33 @@ FetchResult SymbolDownloader::fetch(const FetchTask& task, ProgressCallback prog
                 std::string err;
                 uint64_t bytes = 0;
                 if (target.rfind("http://", 0) == 0 || target.rfind("https://", 0) == 0) {
-                    if (ensure_parent_dir(wdest, err)) {
-                        std::wstring tmp_path = make_temp_path(wdest);
-                        auto redir_start = std::chrono::steady_clock::now();
-                        HttpOutcome redir = http_download_smart(
-                            impl_->hSession, target, wdest, tmp_path, config_, progress_cb);
-                        if (redir.kind == HttpOutcome::Kind::Skipped) {
-                            DeleteFileW(tmp_path.c_str());
-                            res.status = FetchStatus::Skipped;
-                            res.bytes = redir.bytes;
-                            res.source_used = target;
-                            res.message = redir.error;
-                            return res;
-                        }
-                        if (redir.kind == HttpOutcome::Kind::Success &&
-                            decompress_or_move_file(tmp_path, wdest, target_comp, err)) {
-                            DeleteFileW(tmp_path.c_str());
-                            file_exists_nonempty(wdest, &bytes);
-                            res.status = FetchStatus::Downloaded;
-                            res.bytes = bytes;
-                            res.resumed_bytes = std::min(redir.resumed_bytes, bytes);
-                            res.was_compressed = target_comp;
-                            res.source_used = target;
-                            res.elapsed_sec = std::chrono::duration<double>(
-                                                  std::chrono::steady_clock::now() - redir_start)
-                                                  .count();
-                            return res;
-                        }
+                    std::wstring tmp_path = make_temp_path(wdest);
+                    auto redir_start = std::chrono::steady_clock::now();
+                    HttpOutcome redir = http_download_smart(
+                        impl_->hSession, target, wdest, tmp_path, config_, progress_cb);
+                    if (redir.kind == HttpOutcome::Kind::Skipped) {
                         DeleteFileW(tmp_path.c_str());
+                        res.status = FetchStatus::Skipped;
+                        res.bytes = redir.bytes;
+                        res.source_used = target;
+                        res.message = redir.error;
+                        return res;
                     }
+                    if (redir.kind == HttpOutcome::Kind::Success &&
+                        decompress_or_move_file(tmp_path, wdest, target_comp, err)) {
+                        DeleteFileW(tmp_path.c_str());
+                        file_exists_nonempty(wdest, &bytes);
+                        res.status = FetchStatus::Downloaded;
+                        res.bytes = bytes;
+                        res.resumed_bytes = std::min(redir.resumed_bytes, bytes);
+                        res.was_compressed = target_comp;
+                        res.source_used = target;
+                        res.elapsed_sec = std::chrono::duration<double>(
+                                              std::chrono::steady_clock::now() - redir_start)
+                                              .count();
+                        return res;
+                    }
+                    DeleteFileW(tmp_path.c_str());
                 } else if (copy_local_symbol(utf8_to_wide(target), wdest, target_comp, bytes, err, progress_cb)) {
                     res.status = FetchStatus::Downloaded;
                     res.bytes = bytes;
