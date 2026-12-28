@@ -464,12 +464,15 @@ bool open_and_send_following_redirects(HINTERNET hSession,
     return false;
 }
 
+// Probe file existence, total size, and Range support using "GET" with "Range: bytes=0-0".
+// Using GET instead of HEAD avoids 403/405 rejections from proxies/CDN edges that block HEAD,
+// and directly verifies HTTP 206 Partial Content + Content-Range support in a single round trip.
 HttpHeadInfo http_head_once(HINTERNET hSession,
                             const std::string& url,
                             bool insecure_tls) {
     HttpHeadInfo info;
     OpenedHttpResponse resp;
-    if (!open_and_send_following_redirects(hSession, L"HEAD", url, insecure_tls, L"", resp)) {
+    if (!open_and_send_following_redirects(hSession, L"GET", url, insecure_tls, L"Range: bytes=0-0", resp)) {
         info.transient_error = resp.transient_error;
         info.error = resp.error;
         return info;
@@ -485,33 +488,52 @@ HttpHeadInfo http_head_once(HINTERNET hSession,
         info.error = "HTTP " + std::to_string(status_code);
         return info;
     }
-    if (status_code != 200) {
-        // e.g. 405 Method Not Allowed -> caller will fall back to GET
+
+    if (status_code == 206) {
+        // Parse total file size from "Content-Range: bytes 0-0/<total>"
+        wchar_t cr_buf[128] = {};
+        DWORD cr_size = sizeof(cr_buf);
+        if (WinHttpQueryHeaders(resp.hRequest, WINHTTP_QUERY_CONTENT_RANGE,
+                                WINHTTP_HEADER_NAME_BY_INDEX, cr_buf, &cr_size,
+                                WINHTTP_NO_HEADER_INDEX)) {
+            std::string cr = wide_to_utf8(std::wstring(cr_buf));
+            size_t slash = cr.find('/');
+            if (slash != std::string::npos && slash + 1 < cr.size()) {
+                std::string total_str = trim_str(cr.substr(slash + 1));
+                if (!total_str.empty() && total_str != "*") {
+                    info.content_length = std::strtoull(total_str.c_str(), nullptr, 10);
+                }
+            }
+        }
+        // Drain the 1-byte body so WinHTTP keeps the pooled TCP/TLS connection alive
+        char drain_buf[16];
+        DWORD read_n = 0;
+        WinHttpReadData(resp.hRequest, drain_buf, sizeof(drain_buf), &read_n);
+
+        info.supported = (info.content_length > 0);
+        info.accept_ranges = info.supported;
+        if (!info.supported) {
+            info.error = "HTTP 206 missing total length in Content-Range";
+        }
         return info;
     }
 
-    info.supported = true;
-
-    wchar_t cl_buf[64] = {};
-    DWORD cl_size = sizeof(cl_buf);
-    if (WinHttpQueryHeaders(resp.hRequest, WINHTTP_QUERY_CONTENT_LENGTH,
-                            WINHTTP_HEADER_NAME_BY_INDEX, cl_buf, &cl_size,
-                            WINHTTP_NO_HEADER_INDEX)) {
-        info.content_length = _wcstoui64(cl_buf, nullptr, 10);
-    }
-
-    wchar_t ar_buf[64] = {};
-    DWORD ar_size = sizeof(ar_buf);
-    if (WinHttpQueryHeaders(resp.hRequest, WINHTTP_QUERY_ACCEPT_RANGES,
-                            WINHTTP_HEADER_NAME_BY_INDEX, ar_buf, &ar_size,
-                            WINHTTP_NO_HEADER_INDEX)) {
-        std::string ar = wide_to_utf8(std::wstring(ar_buf));
-        for (char& c : ar) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (ar.find("bytes") != std::string::npos) {
-            info.accept_ranges = true;
+    if (status_code == 200) {
+        // Server ignored Range and returned full resource
+        info.supported = true;
+        info.accept_ranges = false;
+        wchar_t cl_buf[64] = {};
+        DWORD cl_size = sizeof(cl_buf);
+        if (WinHttpQueryHeaders(resp.hRequest, WINHTTP_QUERY_CONTENT_LENGTH,
+                                WINHTTP_HEADER_NAME_BY_INDEX, cl_buf, &cl_size,
+                                WINHTTP_NO_HEADER_INDEX)) {
+            info.content_length = _wcstoui64(cl_buf, nullptr, 10);
         }
+        info.error = "HTTP 200 (server ignored Range)";
+        return info;
     }
 
+    info.error = "HTTP " + std::to_string(status_code);
     return info;
 }
 
@@ -1234,10 +1256,10 @@ HttpOutcome http_download_smart(HINTERNET hSession,
     }
 
     if (cfg.verbose && cfg.log_fn) {
-        cfg.log_fn("  [HEAD] supported=" + std::string(head.supported ? "1" : "0") +
+        cfg.log_fn("  [PROBE] supported=" + std::string(head.supported ? "1" : "0") +
                    " len=" + std::to_string(head.content_length) +
                    " accept_ranges=" + std::string(head.accept_ranges ? "1" : "0") +
-                   (head.error.empty() ? "" : (" err=" + head.error)));
+                   (head.error.empty() ? "" : (" info=" + head.error)));
     }
 
     if (head.supported) {
