@@ -786,38 +786,90 @@ HttpOutcome http_download_chunked(HINTERNET hSession,
     out_range_rejected = false;
     HttpOutcome res;
 
-    // Cap chunks so each chunk is at least 1 MB and at most 16 concurrent sub-connections per file
-    int max_by_size = static_cast<int>(std::min<uint64_t>(content_length / (1024ULL * 1024ULL), 16ULL));
-    int num_chunks = std::max(1, std::min(std::min(requested_chunks, 16), max_by_size));
-    if (num_chunks <= 1) {
-        out_range_rejected = true;
-        return res;
-    }
-
     std::wstring part_prefix = resume ? (dest_path + L".dpart") : make_temp_path(dest_path);
     std::wstring meta_path = part_prefix + L".meta";
+    std::wstring prefix_path = part_prefix + L".prefix";
+    uint64_t base_offset = 0;
+
+    // Cap chunks so each chunk is at least 1 MB and at most 16 concurrent sub-connections per file
+    auto compute_chunks = [&](uint64_t bytes_to_split) -> int {
+        int max_by_size = static_cast<int>(std::min<uint64_t>(bytes_to_split / (1024ULL * 1024ULL), 16ULL));
+        return std::max(1, std::min(std::min(requested_chunks, 16), max_by_size));
+    };
+
+    int num_chunks = compute_chunks(content_length);
 
     if (resume) {
         std::string cur_meta;
         uint64_t saved_len = 0;
         int saved_chunks = 0;
+        uint64_t saved_base = 0;
         bool valid_saved = false;
         if (read_meta_text(meta_path, cur_meta)) {
             std::istringstream iss(cur_meta);
             if ((iss >> saved_len >> saved_chunks) &&
                 saved_len == content_length &&
                 saved_chunks >= 2 && saved_chunks <= 16) {
-                // Preserve previously downloaded chunks even if user changed --chunks count
-                num_chunks = saved_chunks;
-                valid_saved = true;
+                if (!(iss >> saved_base)) {
+                    saved_base = 0;
+                }
+                if (saved_base == 0 ||
+                    (saved_base < content_length && get_file_size_or_zero(prefix_path) == saved_base)) {
+                    // Preserve previously downloaded chunks even if user changed --chunks count
+                    num_chunks = saved_chunks;
+                    base_offset = saved_base;
+                    valid_saved = true;
+                }
             }
         }
+
+        // If no valid .dpart exists yet, check if an existing single-connection .part can be upgraded
+        // to multi-chunk download for the remaining tail without losing already-downloaded bytes.
         if (!valid_saved) {
             for (int i = 0; i < 16; ++i) {
                 DeleteFileW((part_prefix + L"." + std::to_wstring(i)).c_str());
             }
-            write_meta_text(meta_path, std::to_string(content_length) + " " + std::to_string(num_chunks));
+            DeleteFileW(prefix_path.c_str());
+
+            std::string single_meta;
+            std::wstring single_part = dest_path + L".part";
+            std::wstring single_meta_path = dest_path + L".part.meta";
+            if (read_meta_text(single_meta_path, single_meta) &&
+                single_meta == std::to_string(content_length)) {
+                uint64_t existing = get_file_size_or_zero(single_part);
+                if (existing > 0 && existing < content_length) {
+                    if ((content_length - existing) < 2ULL * 1024ULL * 1024ULL) {
+                        // Almost finished (< 2 MB left): let single-connection resume finish it cleanly
+                        out_range_rejected = true;
+                        return res;
+                    }
+                    if (MoveFileExW(single_part.c_str(), prefix_path.c_str(),
+                                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+                        DeleteFileW(single_meta_path.c_str());
+                        base_offset = existing;
+                        num_chunks = compute_chunks(content_length - base_offset);
+                    }
+                }
+            }
+
+            if (num_chunks <= 1) {
+                if (base_offset > 0) {
+                    MoveFileExW(prefix_path.c_str(), single_part.c_str(),
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
+                    write_meta_text(single_meta_path, std::to_string(content_length));
+                }
+                out_range_rejected = true;
+                return res;
+            }
+
+            write_meta_text(meta_path,
+                            std::to_string(content_length) + " " +
+                            std::to_string(num_chunks) + " " +
+                            std::to_string(base_offset));
         }
+    } else if (num_chunks <= 1) {
+        out_range_rejected = true;
+        return res;
     }
 
     struct ChunkSpec {
@@ -828,11 +880,12 @@ HttpOutcome http_download_chunked(HINTERNET hSession,
     };
 
     std::vector<ChunkSpec> specs(static_cast<size_t>(num_chunks));
-    uint64_t chunk_size = content_length / static_cast<uint64_t>(num_chunks);
-    uint64_t initial_bytes = 0;
+    uint64_t remaining_bytes = content_length - base_offset;
+    uint64_t chunk_size = remaining_bytes / static_cast<uint64_t>(num_chunks);
+    uint64_t initial_bytes = base_offset;
 
     for (int i = 0; i < num_chunks; ++i) {
-        uint64_t s = static_cast<uint64_t>(i) * chunk_size;
+        uint64_t s = base_offset + static_cast<uint64_t>(i) * chunk_size;
         uint64_t e = (i == num_chunks - 1) ? (content_length - 1) : (s + chunk_size - 1);
         specs[static_cast<size_t>(i)].start = s;
         specs[static_cast<size_t>(i)].end = e;
@@ -949,10 +1002,16 @@ HttpOutcome http_download_chunked(HINTERNET hSession,
         for (const auto& sp : specs) {
             DeleteFileW(sp.path.c_str());
         }
+        DeleteFileW(prefix_path.c_str());
         DeleteFileW(meta_path.c_str());
     };
 
     if (range_rejected_flag.load()) {
+        if (resume && base_offset > 0) {
+            MoveFileExW(prefix_path.c_str(), (dest_path + L".part").c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
+            write_meta_text(dest_path + L".part.meta", std::to_string(content_length));
+        }
         cleanup_parts();
         out_range_rejected = true;
         return res;
@@ -967,7 +1026,7 @@ HttpOutcome http_download_chunked(HINTERNET hSession,
         }
     }
 
-    // Assemble chunks sequentially into out_tmp_path
+    // Assemble optional prefix + chunks sequentially into out_tmp_path
     {
         std::ofstream ofs(fs::path(out_tmp_path), std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) {
@@ -978,14 +1037,10 @@ HttpOutcome http_download_chunked(HINTERNET hSession,
         }
         std::vector<char> copy_buf(256 * 1024);
         uint64_t written = 0;
-        for (const auto& sp : specs) {
-            std::ifstream ifs(fs::path(sp.path), std::ios::binary);
+        auto append_file_to_out = [&](const std::wstring& src) -> bool {
+            std::ifstream ifs(fs::path(src), std::ios::binary);
             if (!ifs.is_open()) {
-                ofs.close();
-                DeleteFileW(out_tmp_path.c_str());
-                res.kind = HttpOutcome::Kind::FatalError;
-                res.error = "Failed to read chunk file during assembly";
-                return res;
+                return false;
             }
             while (ifs) {
                 ifs.read(copy_buf.data(), static_cast<std::streamsize>(copy_buf.size()));
@@ -993,14 +1048,28 @@ HttpOutcome http_download_chunked(HINTERNET hSession,
                 if (n > 0) {
                     ofs.write(copy_buf.data(), n);
                     if (!ofs.good()) {
-                        ofs.close();
-                        DeleteFileW(out_tmp_path.c_str());
-                        res.kind = HttpOutcome::Kind::FatalError;
-                        res.error = "Disk write failed during chunk assembly";
-                        return res;
+                        return false;
                     }
                     written += static_cast<uint64_t>(n);
                 }
+            }
+            return true;
+        };
+
+        if (base_offset > 0 && !append_file_to_out(prefix_path)) {
+            ofs.close();
+            DeleteFileW(out_tmp_path.c_str());
+            res.kind = HttpOutcome::Kind::FatalError;
+            res.error = "Failed to copy resumed prefix during chunk assembly";
+            return res;
+        }
+        for (const auto& sp : specs) {
+            if (!append_file_to_out(sp.path)) {
+                ofs.close();
+                DeleteFileW(out_tmp_path.c_str());
+                res.kind = HttpOutcome::Kind::FatalError;
+                res.error = "Failed to read/write chunk file during assembly";
+                return res;
             }
         }
         ofs.close();
@@ -1164,20 +1233,10 @@ HttpOutcome http_download_smart(HINTERNET hSession,
             }
         }
 
-        // Conversely, if a non-empty single-connection .part matches and no .dpart exists,
-        // prefer resuming the existing .part instead of discarding it.
-        bool prefer_existing_single_part = false;
-        if (cfg.resume && !has_matching_dpart && head.accept_ranges && head.content_length > 0) {
-            std::string pmeta;
-            if (read_meta_text(dest_path + L".part.meta", pmeta) &&
-                pmeta == std::to_string(head.content_length) &&
-                get_file_size_or_zero(dest_path + L".part") > 0) {
-                prefer_existing_single_part = true;
-            }
-        }
-
-        if (!prefer_existing_single_part &&
-            (has_matching_dpart || (cfg.chunks > 1 && head.content_length >= cfg.chunk_threshold)) &&
+        // If --chunks > 1 is requested on a large file (even if an older single-connection .part
+        // already exists on disk), http_download_chunked preserves the .part as a prefix and splits
+        // the remaining tail across parallel chunks so large resumed files still get full speedup!
+        if ((has_matching_dpart || (cfg.chunks > 1 && head.content_length >= cfg.chunk_threshold)) &&
             head.accept_ranges) {
             bool range_rejected = false;
             int effective_chunks = has_matching_dpart ? saved_dpart_chunks : cfg.chunks;
