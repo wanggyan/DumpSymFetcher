@@ -36,6 +36,7 @@ struct FetchResult {
     std::string source_used;
     std::string message;
     uint64_t bytes = 0;
+    uint64_t resumed_bytes = 0; // Bytes already present on disk before resuming
     double elapsed_sec = 0.0;
     bool was_compressed = false;
 };

@@ -262,6 +262,7 @@ struct HttpOutcome {
     Kind kind = Kind::FatalError;
     DWORD status_code = 0;
     uint64_t bytes = 0;
+    uint64_t resumed_bytes = 0;
     std::string body_text; // Used when download_to_memory == true
     std::string error;
 };
@@ -420,6 +421,19 @@ HttpHeadInfo http_head_with_retries(HINTERNET hSession,
 
 constexpr uint64_t kRangeOpenEnd = UINT64_MAX;
 
+struct WinFileHandle {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    WinFileHandle() = default;
+    explicit WinFileHandle(HANDLE handle) : h(handle) {}
+    ~WinFileHandle() {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    WinFileHandle(const WinFileHandle&) = delete;
+    WinFileHandle& operator=(const WinFileHandle&) = delete;
+    bool valid() const { return h != INVALID_HANDLE_VALUE; }
+    operator HANDLE() const { return h; }
+};
+
 HttpOutcome http_get_once(HINTERNET hSession,
                           const std::string& url,
                           const std::wstring& dest_tmp_path,
@@ -429,7 +443,7 @@ HttpOutcome http_get_once(HINTERNET hSession,
                           uint64_t range_start,
                           uint64_t range_end,
                           bool append_file,
-                          const std::function<void(uint64_t /*delta*/, uint64_t /*total_hint*/)>& on_bytes) {
+                          const std::function<void(uint64_t /*delta*/, uint64_t /*total_hint*/, bool /*reset_to_zero*/)>& on_bytes) {
     HttpOutcome out;
 
     std::wstring wurl = utf8_to_wide(url);
@@ -540,6 +554,8 @@ HttpOutcome http_get_once(HINTERNET hSession,
     }
 
     uint64_t content_length = 0;
+    const bool actually_appending = (append_file && status_code == 206);
+    const bool reset_to_zero = (append_file && status_code == 200);
     if (!to_memory) {
         wchar_t cl_buf[64] = {};
         DWORD cl_size = sizeof(cl_buf);
@@ -555,23 +571,30 @@ HttpOutcome http_get_once(HINTERNET hSession,
             return out;
         }
         if (on_bytes) {
-            on_bytes(0, content_length);
+            on_bytes(0, content_length, reset_to_zero);
         }
     }
 
-    std::ofstream ofs;
+    // Use direct Win32 CreateFileW/WriteFile so every 64 KB chunk hits OS file cache immediately
+    // (avoiding lost C++ ofstream user-space buffers if interrupted by Ctrl+C during --resume).
+    WinFileHandle hFile;
     if (!to_memory) {
-        std::ios::openmode mode = std::ios::binary;
-        if (append_file && status_code == 206) {
-            mode |= std::ios::app;
-        } else {
-            mode |= std::ios::trunc;
-        }
-        ofs.open(fs::path(dest_tmp_path), mode);
-        if (!ofs.is_open()) {
+        DWORD disp = actually_appending ? OPEN_ALWAYS : CREATE_ALWAYS;
+        hFile = WinFileHandle(CreateFileW(
+            dest_tmp_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            disp, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!hFile.valid()) {
             out.kind = HttpOutcome::Kind::FatalError;
-            out.error = "Failed to open temporary file for writing";
+            out.error = "Failed to open file for writing: " + format_win32_error(GetLastError());
             return out;
+        }
+        if (actually_appending) {
+            LARGE_INTEGER zero{};
+            if (!SetFilePointerEx(hFile, zero, nullptr, FILE_END)) {
+                out.kind = HttpOutcome::Kind::FatalError;
+                out.error = "SetFilePointerEx(FILE_END) failed: " + format_win32_error(GetLastError());
+                return out;
+            }
         }
     }
 
@@ -602,25 +625,22 @@ HttpOutcome http_get_once(HINTERNET hSession,
                 out.body_text.append(buf.data(), bytes_read);
             }
         } else {
-            ofs.write(buf.data(), static_cast<std::streamsize>(bytes_read));
-            if (!ofs.good()) {
-                out.kind = HttpOutcome::Kind::FatalError;
-                out.error = "Disk write failed";
-                return out;
+            DWORD remaining = bytes_read;
+            const char* ptr = buf.data();
+            while (remaining > 0) {
+                DWORD written = 0;
+                if (!WriteFile(hFile, ptr, remaining, &written, nullptr) || written == 0) {
+                    out.kind = HttpOutcome::Kind::FatalError;
+                    out.error = "WriteFile failed: " + format_win32_error(GetLastError());
+                    return out;
+                }
+                ptr += written;
+                remaining -= written;
             }
         }
         total_bytes += bytes_read;
         if (!to_memory && on_bytes) {
-            on_bytes(bytes_read, content_length);
-        }
-    }
-
-    if (!to_memory) {
-        ofs.close();
-        if (!ofs.good()) {
-            out.kind = HttpOutcome::Kind::FatalError;
-            out.error = "Failed to flush output file";
-            return out;
+            on_bytes(bytes_read, content_length, false);
         }
     }
 
@@ -644,7 +664,8 @@ HttpOutcome http_get_with_retries(HINTERNET hSession,
             std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
         }
         uint64_t downloaded = 0;
-        auto on_bytes = [&](uint64_t delta, uint64_t total_hint) {
+        auto on_bytes = [&](uint64_t delta, uint64_t total_hint, bool reset_to_zero) {
+            if (reset_to_zero) downloaded = 0;
             downloaded += delta;
             if (progress_cb) {
                 progress_cb({downloaded, total_hint});
@@ -652,8 +673,8 @@ HttpOutcome http_get_with_retries(HINTERNET hSession,
         };
         last = http_get_once(hSession, url, dest_tmp_path, to_memory, insecure_tls,
                              max_file_size, 0, kRangeOpenEnd, false,
-                             progress_cb ? std::function<void(uint64_t, uint64_t)>(on_bytes)
-                                         : std::function<void(uint64_t, uint64_t)>());
+                             progress_cb ? std::function<void(uint64_t, uint64_t, bool)>(on_bytes)
+                                         : std::function<void(uint64_t, uint64_t, bool)>());
         if (last.kind != HttpOutcome::Kind::TransientError) {
             return last;
         }
@@ -706,7 +727,7 @@ HttpOutcome http_download_chunked(HINTERNET hSession,
     HttpOutcome res;
 
     // Cap chunks so each chunk is at least 1 MB and at most 16 concurrent sub-connections per file
-    int max_by_size = static_cast<int>(content_length / (1024ULL * 1024ULL));
+    int max_by_size = static_cast<int>(std::min<uint64_t>(content_length / (1024ULL * 1024ULL), 16ULL));
     int num_chunks = std::max(1, std::min(std::min(requested_chunks, 16), max_by_size));
     if (num_chunks <= 1) {
         out_range_rejected = true;
@@ -715,16 +736,27 @@ HttpOutcome http_download_chunked(HINTERNET hSession,
 
     std::wstring part_prefix = resume ? (dest_path + L".dpart") : make_temp_path(dest_path);
     std::wstring meta_path = part_prefix + L".meta";
-    std::string expected_meta = std::to_string(content_length) + " " + std::to_string(num_chunks);
 
     if (resume) {
         std::string cur_meta;
-        if (!read_meta_text(meta_path, cur_meta) || cur_meta != expected_meta) {
-            // Stale or mismatched metadata: clean any old part files
+        uint64_t saved_len = 0;
+        int saved_chunks = 0;
+        bool valid_saved = false;
+        if (read_meta_text(meta_path, cur_meta)) {
+            std::istringstream iss(cur_meta);
+            if ((iss >> saved_len >> saved_chunks) &&
+                saved_len == content_length &&
+                saved_chunks >= 2 && saved_chunks <= 16) {
+                // Preserve previously downloaded chunks even if user changed --chunks count
+                num_chunks = saved_chunks;
+                valid_saved = true;
+            }
+        }
+        if (!valid_saved) {
             for (int i = 0; i < 16; ++i) {
                 DeleteFileW((part_prefix + L"." + std::to_wstring(i)).c_str());
             }
-            write_meta_text(meta_path, expected_meta);
+            write_meta_text(meta_path, std::to_string(content_length) + " " + std::to_string(num_chunks));
         }
     }
 
@@ -794,7 +826,7 @@ HttpOutcome http_download_chunked(HINTERNET hSession,
             uint64_t req_start = spec.start + cur_len;
             bool append = (cur_len > 0);
 
-            auto on_bytes = [&](uint64_t delta, uint64_t /*hint*/) {
+            auto on_bytes = [&](uint64_t delta, uint64_t /*hint*/, bool /*reset*/) {
                 if (delta > 0) {
                     uint64_t now_done = total_downloaded.fetch_add(delta, std::memory_order_relaxed) + delta;
                     if (progress_cb) {
@@ -921,8 +953,12 @@ HttpOutcome http_download_chunked(HINTERNET hSession,
     }
 
     cleanup_parts();
+    // Clean up any leftover single-connection partial files
+    DeleteFileW((dest_path + L".part").c_str());
+    DeleteFileW((dest_path + L".part.meta").c_str());
     res.kind = HttpOutcome::Kind::Success;
     res.bytes = content_length;
+    res.resumed_bytes = initial_bytes;
     return res;
 }
 
@@ -944,7 +980,15 @@ HttpOutcome http_download_resumable_single(HINTERNET hSession,
         write_meta_text(meta_path, expected_meta);
     }
 
+    uint64_t initial_existing = get_file_size_or_zero(part_path);
+    if (initial_existing > content_length) {
+        DeleteFileW(part_path.c_str());
+        initial_existing = 0;
+    }
+
     HttpOutcome last;
+    uint64_t effective_resumed = initial_existing;
+
     for (int attempt = 0; attempt <= retries; ++attempt) {
         if (attempt > 0) {
             int sleep_ms = 500 * (1 << std::min(attempt - 1, 3));
@@ -955,21 +999,27 @@ HttpOutcome http_download_resumable_single(HINTERNET hSession,
         if (existing > content_length) {
             DeleteFileW(part_path.c_str());
             existing = 0;
+            effective_resumed = 0;
         }
         if (existing == content_length && content_length > 0) {
             if (MoveFileExW(part_path.c_str(), out_tmp_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
                 DeleteFileW(meta_path.c_str());
                 last.kind = HttpOutcome::Kind::Success;
                 last.bytes = content_length;
+                last.resumed_bytes = effective_resumed;
                 return last;
             }
         }
 
         uint64_t downloaded = existing;
-        if (progress_cb && existing > 0) {
+        if (progress_cb) {
             progress_cb({existing, content_length});
         }
-        auto on_bytes = [&](uint64_t delta, uint64_t /*hint*/) {
+        auto on_bytes = [&](uint64_t delta, uint64_t /*hint*/, bool reset_to_zero) {
+            if (reset_to_zero) {
+                downloaded = 0;
+                effective_resumed = 0;
+            }
             downloaded += delta;
             if (progress_cb) {
                 progress_cb({std::min(downloaded, content_length), content_length});
@@ -989,6 +1039,7 @@ HttpOutcome http_download_resumable_single(HINTERNET hSession,
                 }
                 DeleteFileW(meta_path.c_str());
                 last.bytes = content_length;
+                last.resumed_bytes = effective_resumed;
                 return last;
             }
             last.kind = HttpOutcome::Kind::TransientError;
@@ -1020,6 +1071,12 @@ HttpOutcome http_download_smart(HINTERNET hSession,
         nf.error = "HTTP 404";
         return nf;
     }
+    if (head.transient_error) {
+        HttpOutcome te;
+        te.kind = HttpOutcome::Kind::TransientError;
+        te.error = head.error.empty() ? "HEAD probe transient error" : head.error;
+        return te;
+    }
 
     if (head.supported) {
         if (cfg.max_file_size > 0 && head.content_length > cfg.max_file_size) {
@@ -1030,11 +1087,43 @@ HttpOutcome http_download_smart(HINTERNET hSession,
             return sk;
         }
 
-        if (cfg.chunks > 1 && head.accept_ranges && head.content_length >= cfg.chunk_threshold) {
+        // If --resume is enabled and an existing chunked .dpart.meta matches this file,
+        // automatically resume those chunks even if --chunks was omitted on the second run.
+        bool has_matching_dpart = false;
+        int saved_dpart_chunks = 0;
+        if (cfg.resume && head.accept_ranges && head.content_length > 0) {
+            std::string dmeta;
+            uint64_t saved_len = 0;
+            if (read_meta_text(dest_path + L".dpart.meta", dmeta)) {
+                std::istringstream iss(dmeta);
+                if ((iss >> saved_len >> saved_dpart_chunks) &&
+                    saved_len == head.content_length &&
+                    saved_dpart_chunks >= 2 && saved_dpart_chunks <= 16) {
+                    has_matching_dpart = true;
+                }
+            }
+        }
+
+        // Conversely, if a non-empty single-connection .part matches and no .dpart exists,
+        // prefer resuming the existing .part instead of discarding it.
+        bool prefer_existing_single_part = false;
+        if (cfg.resume && !has_matching_dpart && head.accept_ranges && head.content_length > 0) {
+            std::string pmeta;
+            if (read_meta_text(dest_path + L".part.meta", pmeta) &&
+                pmeta == std::to_string(head.content_length) &&
+                get_file_size_or_zero(dest_path + L".part") > 0) {
+                prefer_existing_single_part = true;
+            }
+        }
+
+        if (!prefer_existing_single_part &&
+            (has_matching_dpart || (cfg.chunks > 1 && head.content_length >= cfg.chunk_threshold)) &&
+            head.accept_ranges) {
             bool range_rejected = false;
+            int effective_chunks = has_matching_dpart ? saved_dpart_chunks : cfg.chunks;
             HttpOutcome ch = http_download_chunked(
                 hSession, url, dest_path, out_tmp_path, head.content_length,
-                cfg.chunks, cfg.insecure_tls, cfg.retries, cfg.resume,
+                effective_chunks, cfg.insecure_tls, cfg.retries, cfg.resume,
                 progress_cb, range_rejected);
             if (!range_rejected) {
                 return ch;
@@ -1364,6 +1453,7 @@ FetchResult SymbolDownloader::fetch(const FetchTask& task, ProgressCallback prog
                 file_exists_nonempty(wdest, &final_bytes);
                 res.status = FetchStatus::Downloaded;
                 res.bytes = final_bytes;
+                res.resumed_bytes = std::min(ho.resumed_bytes, final_bytes);
                 res.was_compressed = cand.compressed;
                 res.source_used = src.location;
                 res.elapsed_sec = std::chrono::duration<double>(
@@ -1413,6 +1503,7 @@ FetchResult SymbolDownloader::fetch(const FetchTask& task, ProgressCallback prog
                             file_exists_nonempty(wdest, &bytes);
                             res.status = FetchStatus::Downloaded;
                             res.bytes = bytes;
+                            res.resumed_bytes = std::min(redir.resumed_bytes, bytes);
                             res.was_compressed = target_comp;
                             res.source_used = target;
                             res.elapsed_sec = std::chrono::duration<double>(

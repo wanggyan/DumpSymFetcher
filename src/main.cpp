@@ -596,11 +596,15 @@ int main(int argc, char* argv[]) {
                 << "[" << (task.kind == dumpsym::ArtifactKind::Pdb ? "PDB" : "PE ") << "] "
                 << task.filename << " (" << task.id << ")";
             if (r.status == dumpsym::FetchStatus::Downloaded) {
+                uint64_t net_bytes = (r.bytes >= r.resumed_bytes) ? (r.bytes - r.resumed_bytes) : r.bytes;
                 oss << " - " << format_bytes(r.bytes);
+                if (r.resumed_bytes > 0) {
+                    oss << " (resumed " << format_bytes(r.resumed_bytes) << ")";
+                }
                 if (r.elapsed_sec > 0.001) {
                     oss << " in " << dumpsym::ProgressUI::format_duration(r.elapsed_sec)
                         << " (" << dumpsym::ProgressUI::format_speed(
-                                       static_cast<double>(r.bytes) / r.elapsed_sec)
+                                       static_cast<double>(net_bytes) / r.elapsed_sec)
                         << ")";
                 }
                 if (r.was_compressed) oss << " [extracted]";
@@ -612,7 +616,10 @@ int main(int argc, char* argv[]) {
                 oss << " - " << r.message;
             }
 
-            uint64_t added_bytes = (r.status == dumpsym::FetchStatus::Downloaded) ? r.bytes : 0;
+            uint64_t added_bytes = 0;
+            if (r.status == dumpsym::FetchStatus::Downloaded) {
+                added_bytes = (r.bytes >= r.resumed_bytes) ? (r.bytes - r.resumed_bytes) : r.bytes;
+            }
             progress_ui.complete_task(tid, oss.str(), added_bytes);
             return r;
         }));
@@ -622,13 +629,15 @@ int main(int argc, char* argv[]) {
     results.reserve(tasks.size());
     size_t n_downloaded = 0, n_cached = 0, n_skipped = 0, n_not_found = 0, n_failed = 0;
     uint64_t total_downloaded_bytes = 0;
+    uint64_t total_resumed_bytes = 0;
 
     for (auto& fut : futures) {
         dumpsym::FetchResult r = fut.get();
         switch (r.status) {
             case dumpsym::FetchStatus::Downloaded:
                 ++n_downloaded;
-                total_downloaded_bytes += r.bytes;
+                total_downloaded_bytes += (r.bytes >= r.resumed_bytes) ? (r.bytes - r.resumed_bytes) : r.bytes;
+                total_resumed_bytes += r.resumed_bytes;
                 break;
             case dumpsym::FetchStatus::Cached:
                 ++n_cached;
@@ -655,6 +664,9 @@ int main(int argc, char* argv[]) {
     double total_elapsed_sec = static_cast<double>(elapsed_ms) / 1000.0;
     std::cout << "\n==================== Summary ====================\n"
               << "  Downloaded : " << n_downloaded << " (" << format_bytes(total_downloaded_bytes) << ")";
+    if (total_resumed_bytes > 0) {
+        std::cout << " + resumed " << format_bytes(total_resumed_bytes);
+    }
     if (elapsed_ms > 0 && total_downloaded_bytes > 0) {
         double avg_bps = static_cast<double>(total_downloaded_bytes) / total_elapsed_sec;
         std::cout << " | Avg Speed: " << dumpsym::ProgressUI::format_speed(avg_bps);

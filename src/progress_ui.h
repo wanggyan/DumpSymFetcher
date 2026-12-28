@@ -117,12 +117,14 @@ public:
         auto& item = active_[transfer_id];
         if (item.filename.empty()) {
             item.filename = filename;
+            item.initial_bytes = downloaded_bytes;
             item.start_time = now;
             item.last_update = now;
             item.samples.emplace_back(now, downloaded_bytes);
         } else {
             if (downloaded_bytes < item.downloaded_bytes) {
                 // Transfer restarted (e.g. retry or fallback candidate)
+                item.initial_bytes = downloaded_bytes;
                 item.start_time = now;
                 item.samples.clear();
                 item.samples.emplace_back(now, downloaded_bytes);
@@ -198,6 +200,7 @@ public:
 private:
     struct ActiveTransfer {
         std::string filename;
+        uint64_t initial_bytes = 0;
         uint64_t downloaded_bytes = 0;
         uint64_t total_bytes = 0;
         TimePoint start_time;
@@ -247,7 +250,10 @@ private:
         }
         double total_dt = std::chrono::duration<double>(now - item.start_time).count();
         if (total_dt >= 0.01) {
-            return static_cast<double>(item.downloaded_bytes) / total_dt;
+            uint64_t session_bytes = (item.downloaded_bytes >= item.initial_bytes)
+                                         ? (item.downloaded_bytes - item.initial_bytes)
+                                         : 0;
+            return static_cast<double>(session_bytes) / total_dt;
         }
         return 0.0;
     }
@@ -305,7 +311,9 @@ private:
             const auto& item = kv.second;
             double speed = compute_speed(item, now);
             total_speed += speed;
-            in_flight_bytes += item.downloaded_bytes;
+            if (item.downloaded_bytes >= item.initial_bytes) {
+                in_flight_bytes += (item.downloaded_bytes - item.initial_bytes);
+            }
 
             if (shown_bars >= max_bars) {
                 continue;
