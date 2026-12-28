@@ -586,7 +586,7 @@ int main(int argc, char* argv[]) {
         futures.push_back(pool.enqueue([&, task]() {
             uint64_t tid = next_transfer_id.fetch_add(1, std::memory_order_relaxed);
             auto progress_cb = [&progress_ui, tid, &task](const dumpsym::DownloadProgress& p) {
-                progress_ui.update_transfer(tid, task.filename, p.downloaded_bytes, p.total_bytes);
+                progress_ui.update_transfer(tid, task.filename, p.downloaded_bytes, p.total_bytes, p.active_chunks);
             };
 
             dumpsym::FetchResult r = downloader.fetch(task, progress_cb);

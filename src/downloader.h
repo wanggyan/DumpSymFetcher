@@ -44,6 +44,7 @@ struct FetchResult {
 struct DownloadProgress {
     uint64_t downloaded_bytes = 0;
     uint64_t total_bytes = 0; // 0 when Content-Length is unknown
+    int active_chunks = 1;    // >1 when Range multi-connection chunking is active
 };
 
 using ProgressCallback = std::function<void(const DownloadProgress&)>;

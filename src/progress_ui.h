@@ -111,7 +111,8 @@ public:
     void update_transfer(uint64_t transfer_id,
                          const std::string& filename,
                          uint64_t downloaded_bytes,
-                         uint64_t total_bytes) {
+                         uint64_t total_bytes,
+                         int active_chunks = 1) {
         std::lock_guard<std::mutex> lock(mutex_);
         TimePoint now = Clock::now();
         auto& item = active_[transfer_id];
@@ -140,6 +141,7 @@ public:
         }
         item.downloaded_bytes = downloaded_bytes;
         item.total_bytes = total_bytes;
+        item.active_chunks = std::max(1, active_chunks);
 
         if (vt_enabled_ &&
             std::chrono::duration<double>(now - last_render_).count() >= 0.08) {
@@ -203,6 +205,7 @@ private:
         uint64_t initial_bytes = 0;
         uint64_t downloaded_bytes = 0;
         uint64_t total_bytes = 0;
+        int active_chunks = 1;
         TimePoint start_time;
         TimePoint last_update;
         std::deque<std::pair<TimePoint, uint64_t>> samples;
@@ -340,8 +343,12 @@ private:
                                        : format_bytes(item.downloaded_bytes);
             double file_elapsed = std::chrono::duration<double>(now - item.start_time).count();
 
+            std::string tag = (item.active_chunks > 1)
+                                  ? ("[" + std::to_string(item.active_chunks) + "x]")
+                                  : "[>] ";
+            if (tag.size() < 4) tag.append(4 - tag.size(), ' ');
             std::ostringstream oss;
-            oss << "  [>] " << fit_name(item.filename, 24)
+            oss << "  " << tag << " " << fit_name(item.filename, 23)
                 << " [" << bar << "] "
                 << pct_buf << " "
                 << std::setw(18) << std::right << size_str << " "

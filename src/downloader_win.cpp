@@ -6,6 +6,10 @@
 #include <winhttp.h>
 #include <setupapi.h>
 
+#ifndef WINHTTP_DISABLE_REDIRECTS
+#define WINHTTP_DISABLE_REDIRECTS 0x00000002
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -280,6 +284,15 @@ struct WinHttpHandle {
     HINTERNET h = nullptr;
     WinHttpHandle() = default;
     explicit WinHttpHandle(HINTERNET handle) : h(handle) {}
+    WinHttpHandle(WinHttpHandle&& other) noexcept : h(other.h) { other.h = nullptr; }
+    WinHttpHandle& operator=(WinHttpHandle&& other) noexcept {
+        if (this != &other) {
+            if (h) WinHttpCloseHandle(h);
+            h = other.h;
+            other.h = nullptr;
+        }
+        return *this;
+    }
     ~WinHttpHandle() {
         if (h) WinHttpCloseHandle(h);
     }
@@ -288,80 +301,181 @@ struct WinHttpHandle {
     operator HINTERNET() const { return h; }
 };
 
+struct OpenedHttpResponse {
+    WinHttpHandle hConnect;
+    WinHttpHandle hRequest;
+    DWORD status_code = 0;
+    bool transient_error = false;
+    std::string error;
+};
+
+std::wstring resolve_redirect_location(const std::wstring& base_scheme,
+                                       const std::wstring& base_host,
+                                       INTERNET_PORT base_port,
+                                       const std::wstring& loc) {
+    if (loc.rfind(L"http://", 0) == 0 || loc.rfind(L"https://", 0) == 0) {
+        return loc;
+    }
+    if (loc.rfind(L"//", 0) == 0) {
+        return base_scheme + L":" + loc;
+    }
+    std::wstring origin = base_scheme + L"://" + base_host;
+    bool is_default_port = (base_scheme == L"https" && base_port == 443) ||
+                           (base_scheme == L"http" && base_port == 80);
+    if (!is_default_port && base_port != 0) {
+        origin += L":" + std::to_wstring(base_port);
+    }
+    if (!loc.empty() && loc[0] == L'/') {
+        return origin + loc;
+    }
+    return origin + L"/" + loc;
+}
+
+// Manually follow HTTP 301/302/303/307/308 redirects so Range headers are ALWAYS
+// explicitly re-sent to the redirected CDN/Blob URL (WinHTTP drops/fails Range on
+// cross-host automatic redirects such as msdl.microsoft.com -> *.blob.core.windows.net).
+bool open_and_send_following_redirects(HINTERNET hSession,
+                                       const wchar_t* verb,
+                                       const std::string& initial_url,
+                                       bool insecure_tls,
+                                       const std::wstring& range_header,
+                                       OpenedHttpResponse& out_resp) {
+    std::wstring cur_url = utf8_to_wide(initial_url);
+
+    for (int hop = 0; hop < 10; ++hop) {
+        URL_COMPONENTS uc{};
+        uc.dwStructSize = sizeof(uc);
+        std::vector<wchar_t> host_buf(512, L'\0');
+        std::vector<wchar_t> path_buf(4096, L'\0');
+        std::vector<wchar_t> extra_buf(4096, L'\0');
+        uc.lpszHostName = host_buf.data();
+        uc.dwHostNameLength = static_cast<DWORD>(host_buf.size());
+        uc.lpszUrlPath = path_buf.data();
+        uc.dwUrlPathLength = static_cast<DWORD>(path_buf.size());
+        uc.lpszExtraInfo = extra_buf.data();
+        uc.dwExtraInfoLength = static_cast<DWORD>(extra_buf.size());
+
+        if (!WinHttpCrackUrl(cur_url.c_str(), static_cast<DWORD>(cur_url.size()), 0, &uc)) {
+            out_resp.transient_error = false;
+            out_resp.error = "Invalid URL: " + wide_to_utf8(cur_url);
+            return false;
+        }
+
+        std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+        std::wstring full_path(uc.lpszUrlPath, uc.dwUrlPathLength);
+        if (uc.dwExtraInfoLength > 0) {
+            full_path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+        }
+        if (full_path.empty()) full_path = L"/";
+
+        WinHttpHandle hConnect(WinHttpConnect(hSession, host.c_str(), uc.nPort, 0));
+        if (!hConnect) {
+            out_resp.transient_error = true;
+            out_resp.error = "WinHttpConnect failed: " + format_win32_error(GetLastError());
+            return false;
+        }
+
+        DWORD req_flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+        WinHttpHandle hRequest(WinHttpOpenRequest(
+            hConnect, verb, full_path.c_str(), nullptr, WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES, req_flags));
+        if (!hRequest) {
+            out_resp.transient_error = true;
+            out_resp.error = "WinHttpOpenRequest failed: " + format_win32_error(GetLastError());
+            return false;
+        }
+
+        // Handle redirects manually to guarantee Range headers reach the final CDN/Blob host
+        DWORD disable_flags = WINHTTP_DISABLE_REDIRECTS;
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_DISABLE_FEATURE, &disable_flags, sizeof(disable_flags));
+
+        if (insecure_tls && uc.nScheme == INTERNET_SCHEME_HTTPS) {
+            DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                              SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                              SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                              SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+            WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
+        }
+
+        if (!range_header.empty()) {
+            WinHttpAddRequestHeaders(hRequest, range_header.c_str(),
+                                     static_cast<DWORD>(range_header.size()),
+                                     WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+        }
+
+        if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+            out_resp.transient_error = true;
+            out_resp.error = "WinHttpSendRequest failed: " + format_win32_error(GetLastError());
+            return false;
+        }
+
+        if (!WinHttpReceiveResponse(hRequest, nullptr)) {
+            out_resp.transient_error = true;
+            out_resp.error = "WinHttpReceiveResponse failed: " + format_win32_error(GetLastError());
+            return false;
+        }
+
+        DWORD status_code = 0;
+        DWORD status_size = sizeof(status_code);
+        if (!WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_size,
+                                 WINHTTP_NO_HEADER_INDEX)) {
+            out_resp.transient_error = true;
+            out_resp.error = "Failed to query HTTP status code";
+            return false;
+        }
+
+        if (status_code == 301 || status_code == 302 || status_code == 303 ||
+            status_code == 307 || status_code == 308) {
+            DWORD loc_bytes = 0;
+            WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LOCATION,
+                                WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &loc_bytes,
+                                WINHTTP_NO_HEADER_INDEX);
+            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || loc_bytes == 0) {
+                out_resp.transient_error = false;
+                out_resp.error = "Redirect response missing Location header";
+                return false;
+            }
+            std::wstring loc_buf(loc_bytes / sizeof(wchar_t), L'\0');
+            if (!WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LOCATION,
+                                     WINHTTP_HEADER_NAME_BY_INDEX, &loc_buf[0], &loc_bytes,
+                                     WINHTTP_NO_HEADER_INDEX)) {
+                out_resp.transient_error = true;
+                out_resp.error = "Failed to read Location header";
+                return false;
+            }
+            while (!loc_buf.empty() && loc_buf.back() == L'\0') {
+                loc_buf.pop_back();
+            }
+            std::wstring base_scheme = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? L"https" : L"http";
+            cur_url = resolve_redirect_location(base_scheme, host, uc.nPort, loc_buf);
+            continue;
+        }
+
+        out_resp.hConnect = std::move(hConnect);
+        out_resp.hRequest = std::move(hRequest);
+        out_resp.status_code = status_code;
+        return true;
+    }
+
+    out_resp.transient_error = false;
+    out_resp.error = "Too many HTTP redirects";
+    return false;
+}
+
 HttpHeadInfo http_head_once(HINTERNET hSession,
                             const std::string& url,
                             bool insecure_tls) {
     HttpHeadInfo info;
-
-    std::wstring wurl = utf8_to_wide(url);
-    URL_COMPONENTS uc{};
-    uc.dwStructSize = sizeof(uc);
-    wchar_t host_buf[512] = {};
-    wchar_t path_buf[2048] = {};
-    uc.lpszHostName = host_buf;
-    uc.dwHostNameLength = static_cast<DWORD>(std::size(host_buf));
-    uc.lpszUrlPath = path_buf;
-    uc.dwUrlPathLength = static_cast<DWORD>(std::size(path_buf));
-
-    if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
-        info.error = "Invalid URL: " + url;
+    OpenedHttpResponse resp;
+    if (!open_and_send_following_redirects(hSession, L"HEAD", url, insecure_tls, L"", resp)) {
+        info.transient_error = resp.transient_error;
+        info.error = resp.error;
         return info;
     }
 
-    std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
-    std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
-    if (path.empty()) path = L"/";
-
-    WinHttpHandle hConnect(WinHttpConnect(hSession, host.c_str(), uc.nPort, 0));
-    if (!hConnect) {
-        info.transient_error = true;
-        info.error = "WinHttpConnect failed: " + format_win32_error(GetLastError());
-        return info;
-    }
-
-    DWORD req_flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    WinHttpHandle hRequest(WinHttpOpenRequest(
-        hConnect, L"HEAD", path.c_str(), nullptr, WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES, req_flags));
-    if (!hRequest) {
-        info.transient_error = true;
-        info.error = "WinHttpOpenRequest failed: " + format_win32_error(GetLastError());
-        return info;
-    }
-
-    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
-
-    if (insecure_tls && uc.nScheme == INTERNET_SCHEME_HTTPS) {
-        DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
-                          SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
-                          SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
-                          SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-        WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
-    }
-
-    if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
-        info.transient_error = true;
-        info.error = "WinHttpSendRequest(HEAD) failed: " + format_win32_error(GetLastError());
-        return info;
-    }
-
-    if (!WinHttpReceiveResponse(hRequest, nullptr)) {
-        info.transient_error = true;
-        info.error = "WinHttpReceiveResponse(HEAD) failed: " + format_win32_error(GetLastError());
-        return info;
-    }
-
-    DWORD status_code = 0;
-    DWORD status_size = sizeof(status_code);
-    if (!WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_size,
-                             WINHTTP_NO_HEADER_INDEX)) {
-        info.transient_error = true;
-        return info;
-    }
-
+    DWORD status_code = resp.status_code;
     if (status_code == 404 || status_code == 410) {
         info.not_found = true;
         return info;
@@ -380,7 +494,7 @@ HttpHeadInfo http_head_once(HINTERNET hSession,
 
     wchar_t cl_buf[64] = {};
     DWORD cl_size = sizeof(cl_buf);
-    if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH,
+    if (WinHttpQueryHeaders(resp.hRequest, WINHTTP_QUERY_CONTENT_LENGTH,
                             WINHTTP_HEADER_NAME_BY_INDEX, cl_buf, &cl_size,
                             WINHTTP_NO_HEADER_INDEX)) {
         info.content_length = _wcstoui64(cl_buf, nullptr, 10);
@@ -388,7 +502,7 @@ HttpHeadInfo http_head_once(HINTERNET hSession,
 
     wchar_t ar_buf[64] = {};
     DWORD ar_size = sizeof(ar_buf);
-    if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_ACCEPT_RANGES,
+    if (WinHttpQueryHeaders(resp.hRequest, WINHTTP_QUERY_ACCEPT_RANGES,
                             WINHTTP_HEADER_NAME_BY_INDEX, ar_buf, &ar_size,
                             WINHTTP_NO_HEADER_INDEX)) {
         std::string ar = wide_to_utf8(std::wstring(ar_buf));
@@ -446,87 +560,24 @@ HttpOutcome http_get_once(HINTERNET hSession,
                           const std::function<void(uint64_t /*delta*/, uint64_t /*total_hint*/, bool /*reset_to_zero*/)>& on_bytes) {
     HttpOutcome out;
 
-    std::wstring wurl = utf8_to_wide(url);
-    URL_COMPONENTS uc{};
-    uc.dwStructSize = sizeof(uc);
-    wchar_t host_buf[512] = {};
-    wchar_t path_buf[2048] = {};
-    uc.lpszHostName = host_buf;
-    uc.dwHostNameLength = static_cast<DWORD>(std::size(host_buf));
-    uc.lpszUrlPath = path_buf;
-    uc.dwUrlPathLength = static_cast<DWORD>(std::size(path_buf));
-
-    if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
-        out.kind = HttpOutcome::Kind::FatalError;
-        out.error = "Invalid URL: " + url;
-        return out;
-    }
-
-    std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
-    std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
-    if (path.empty()) path = L"/";
-
-    WinHttpHandle hConnect(WinHttpConnect(hSession, host.c_str(), uc.nPort, 0));
-    if (!hConnect) {
-        out.kind = HttpOutcome::Kind::TransientError;
-        out.error = "WinHttpConnect failed: " + format_win32_error(GetLastError());
-        return out;
-    }
-
-    DWORD req_flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    WinHttpHandle hRequest(WinHttpOpenRequest(
-        hConnect, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES, req_flags));
-    if (!hRequest) {
-        out.kind = HttpOutcome::Kind::TransientError;
-        out.error = "WinHttpOpenRequest failed: " + format_win32_error(GetLastError());
-        return out;
-    }
-
-    // Allow cross-host & HTTP->HTTPS redirects (required for msdl.microsoft.com CDN)
-    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
-
-    if (insecure_tls && uc.nScheme == INTERNET_SCHEME_HTTPS) {
-        DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
-                          SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
-                          SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
-                          SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-        WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
-    }
-
     const bool has_range = (range_start > 0 || range_end != kRangeOpenEnd);
+    std::wstring range_hdr;
     if (has_range) {
-        std::wstring range_hdr = L"Range: bytes=" + std::to_wstring(range_start) + L"-";
+        range_hdr = L"Range: bytes=" + std::to_wstring(range_start) + L"-";
         if (range_end != kRangeOpenEnd) {
             range_hdr += std::to_wstring(range_end);
         }
-        WinHttpAddRequestHeaders(hRequest, range_hdr.c_str(), static_cast<DWORD>(range_hdr.size()),
-                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
 
-    if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
-        out.kind = HttpOutcome::Kind::TransientError;
-        out.error = "WinHttpSendRequest failed: " + format_win32_error(GetLastError());
+    OpenedHttpResponse resp;
+    if (!open_and_send_following_redirects(hSession, L"GET", url, insecure_tls, range_hdr, resp)) {
+        out.kind = resp.transient_error ? HttpOutcome::Kind::TransientError : HttpOutcome::Kind::FatalError;
+        out.error = resp.error;
         return out;
     }
 
-    if (!WinHttpReceiveResponse(hRequest, nullptr)) {
-        out.kind = HttpOutcome::Kind::TransientError;
-        out.error = "WinHttpReceiveResponse failed: " + format_win32_error(GetLastError());
-        return out;
-    }
-
-    DWORD status_code = 0;
-    DWORD status_size = sizeof(status_code);
-    if (!WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_size,
-                             WINHTTP_NO_HEADER_INDEX)) {
-        out.kind = HttpOutcome::Kind::TransientError;
-        out.error = "Failed to query HTTP status code";
-        return out;
-    }
+    HINTERNET hRequest = resp.hRequest;
+    DWORD status_code = resp.status_code;
 
     out.status_code = status_code;
     if (status_code == 404 || status_code == 410) {
@@ -794,7 +845,7 @@ HttpOutcome http_download_chunked(HINTERNET hSession,
     std::atomic<bool> range_rejected_flag{false};
 
     if (progress_cb) {
-        progress_cb({initial_bytes, content_length});
+        progress_cb({initial_bytes, content_length, num_chunks});
     }
 
     auto run_chunk = [&](int idx) {
@@ -830,7 +881,7 @@ HttpOutcome http_download_chunked(HINTERNET hSession,
                 if (delta > 0) {
                     uint64_t now_done = total_downloaded.fetch_add(delta, std::memory_order_relaxed) + delta;
                     if (progress_cb) {
-                        progress_cb({std::min(now_done, content_length), content_length});
+                        progress_cb({std::min(now_done, content_length), content_length, num_chunks});
                     }
                 }
             };
@@ -1121,6 +1172,10 @@ HttpOutcome http_download_smart(HINTERNET hSession,
             head.accept_ranges) {
             bool range_rejected = false;
             int effective_chunks = has_matching_dpart ? saved_dpart_chunks : cfg.chunks;
+            if (cfg.verbose && cfg.log_fn) {
+                cfg.log_fn("  [CHUNKED " + std::to_string(effective_chunks) + "x] " + url +
+                           " (" + std::to_string(head.content_length) + " bytes)");
+            }
             HttpOutcome ch = http_download_chunked(
                 hSession, url, dest_path, out_tmp_path, head.content_length,
                 effective_chunks, cfg.insecure_tls, cfg.retries, cfg.resume,
@@ -1128,10 +1183,16 @@ HttpOutcome http_download_smart(HINTERNET hSession,
             if (!range_rejected) {
                 return ch;
             }
+            if (cfg.verbose && cfg.log_fn) {
+                cfg.log_fn("  [FALLBACK] Server rejected Range (HTTP 200), falling back to single connection");
+            }
             // Fall through to single-connection if server rejected Range
         }
 
         if (cfg.resume && head.accept_ranges && head.content_length > 0) {
+            if (cfg.verbose && cfg.log_fn) {
+                cfg.log_fn("  [RESUME] " + url + " (" + std::to_string(head.content_length) + " bytes)");
+            }
             return http_download_resumable_single(
                 hSession, url, dest_path, out_tmp_path, head.content_length,
                 cfg.insecure_tls, cfg.retries, progress_cb);
@@ -1273,6 +1334,10 @@ bool SymbolDownloader::init(std::string& error_msg) {
 
     int timeout_ms = std::max(1, config_.timeout_sec) * 1000;
     WinHttpSetTimeouts(impl_->hSession, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+
+    // Ensure high per-server connection concurrency for --chunks multi-connection downloads
+    DWORD max_conns = 64;
+    WinHttpSetOption(impl_->hSession, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &max_conns, sizeof(max_conns));
 
     return true;
 }
