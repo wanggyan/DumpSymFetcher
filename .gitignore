@@ -1,0 +1,40 @@
+# Build directories
+build/
+out/
+.vs/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+*.sln
+*.vcxproj*
+*.filters
+*.user
+
+# Compiled binaries & debug files
+*.exe
+*.dll
+*.lib
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.idb
+
+# Dump files & downloaded symbol caches
+*.dmp
+*.mdmp
+*.cab
+*.pd_
+*.dl_
+*.ex_
+*.part
+*.part.meta
+*.dpart*
+symbols/
+
+# Editor / OS junk
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
